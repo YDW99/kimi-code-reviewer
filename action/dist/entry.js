@@ -15,7 +15,12 @@
 //     * send the request with node:https instead of Node's global fetch
 //       (undici), whose default headersTimeout is 300 s and produced
 //       "Review failed: fetch failed" at ~5 min on Regalia PR #103;
-//     * enforce a 900 s (15 min) wall-clock timeout across headers and body.
+//     * replace upstream's fixed max_tokens=16384 with
+//       max_completion_tokens=65536 and reasoning_effort=low. K3.1 Pro always
+//       thinks, so 16,384 was consumed entirely by reasoning and the JSON
+//       answer was truncated (PR #103: "Failed to parse Kimi response as
+//       JSON", exactly 16,384 output tokens);
+//     * enforce a 1500 s (25 min) wall-clock timeout across headers and body.
 //   All other requests (GitHub API, etc.) pass through to globalThis.fetch.
 //
 // Note: rebuilding action/dist/index.js with ncc after bumping
@@ -25,8 +30,23 @@
 import https from 'node:https';
 import { URL } from 'node:url';
 
-const TIMEOUT_MS = 900_000;
+const TIMEOUT_MS = 1_500_000;
 const originalFetch = globalThis.fetch;
+
+function patchChatRequest(init = {}) {
+  if (typeof init.body !== 'string') return init;
+  let payload;
+  try {
+    payload = JSON.parse(init.body);
+  } catch {
+    return init;
+  }
+  if (!payload || typeof payload !== 'object') return init;
+  delete payload.max_tokens;
+  payload.max_completion_tokens = 65536;
+  payload.reasoning_effort = 'low';
+  return { ...init, body: JSON.stringify(payload) };
+}
 
 function fetchViaNodeHttps(url, init = {}) {
   return new Promise((resolve, reject) => {
@@ -88,7 +108,7 @@ globalThis.fetch = async (input, init) => {
   if (!url.includes('/chat/completions')) {
     return originalFetch(input, init);
   }
-  return fetchViaNodeHttps(url, init);
+  return fetchViaNodeHttps(url, patchChatRequest(init));
 };
 
 await import('./index.js');
