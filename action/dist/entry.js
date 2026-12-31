@@ -25,7 +25,13 @@
 //       output tokens);
 //     * enforce a 1500 s (25 min) client wall-clock timeout across headers and
 //       body. Note: Moonshot's non-streaming server timeout is 900 s; this
-//       client cap cannot extend it.
+//       client cap cannot extend it;
+//     * retry transient Moonshot failures: HTTP 408/425/429/5xx responses and
+//       socket/network errors, with exponential backoff + jitter and
+//       Retry-After support (up to 7 retries, shared 1500 s deadline). This
+//       prevents a Tier-0 "1 concurrent request" 429 from turning an advisory
+//       review into a silent no-review, while never retrying 4xx auth/input
+//       errors.
 //   All other requests (GitHub API, etc.) pass through to globalThis.fetch.
 //
 // Note: rebuilding action/dist/index.js with ncc after bumping
@@ -96,7 +102,36 @@ function patchChatRequest(init = {}) {
   return { ...init, body: JSON.stringify(payload) };
 }
 
-function fetchViaNodeHttps(url, init = {}) {
+const MAX_RETRIES = 7;
+const RETRY_BASE_MS = 2_000;
+const RETRY_MAX_MS = 120_000;
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(headers) {
+  if (!headers) return null;
+  const raw = headers['retry-after'] ?? headers['Retry-After'];
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const seconds = Number(text);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(text);
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return null;
+}
+
+function retryDelayMs(attempt, headers) {
+  const exponential = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** attempt);
+  const jitter = Math.floor(Math.random() * Math.min(1_000, Math.max(0, exponential * 0.2)));
+  const retryAfter = parseRetryAfterMs(headers);
+  return Math.min(RETRY_MAX_MS, Math.max(retryAfter ?? 0, exponential + jitter));
+}
+
+function requestOnce(url, init, timeoutMs) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const method = init.method || 'GET';
@@ -141,12 +176,38 @@ function fetchViaNodeHttps(url, init = {}) {
     );
     timer = setTimeout(() => {
       req.destroy(new Error(`Kimi API request timed out after ${TIMEOUT_MS} ms`));
-    }, TIMEOUT_MS);
+    }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
     req.on('error', (err) => finish(reject, err));
     if (body != null) req.write(body);
     req.end();
   });
+}
+
+async function fetchViaNodeHttps(url, init = {}) {
+  const deadline = Date.now() + TIMEOUT_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Kimi API request timed out after ${TIMEOUT_MS} ms`);
+    }
+    let response;
+    try {
+      response = await requestOnce(url, init, remaining);
+    } catch (err) {
+      if (attempt >= MAX_RETRIES || Date.now() >= deadline) throw err;
+      const delay = retryDelayMs(attempt, null);
+      warn(`Moonshot API request failed (${err instanceof Error ? err.message : String(err)}); retry ${attempt + 1}/${MAX_RETRIES} after ${delay} ms.`);
+      await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
+      continue;
+    }
+    if (!RETRYABLE_STATUS.has(response.status) || attempt >= MAX_RETRIES) {
+      return response;
+    }
+    const delay = retryDelayMs(attempt, response.headers);
+    warn(`Moonshot API returned HTTP ${response.status}; retry ${attempt + 1}/${MAX_RETRIES} after ${delay} ms.`);
+    await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
+  }
 }
 
 globalThis.fetch = async (input, init) => {
