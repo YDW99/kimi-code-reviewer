@@ -15,12 +15,17 @@
 //     * send the request with node:https instead of Node's global fetch
 //       (undici), whose default headersTimeout is 300 s and produced
 //       "Review failed: fetch failed" at ~5 min on Regalia PR #103;
-//     * replace upstream's fixed max_tokens=16384 with
-//       max_completion_tokens=65536 and reasoning_effort=low. K3.1 Pro always
-//       thinks, so 16,384 was consumed entirely by reasoning and the JSON
-//       answer was truncated (PR #103: "Failed to parse Kimi response as
-//       JSON", exactly 16,384 output tokens);
-//     * enforce a 1500 s (25 min) wall-clock timeout across headers and body.
+//     * replace upstream's fixed max_tokens=16384 with a Kimi K3.1 Pro
+//       configuration: default reasoning_effort=high and
+//       max_completion_tokens=131072 (the API default). Both are configurable
+//       through action inputs so the workflow can select low/high/max without
+//       changing the pin. Invalid values fail safe to the defaults as K3.1 Pro
+//       always thinks and a small completion budget truncates the JSON answer
+//       (PR #103: "Failed to parse Kimi response as JSON", exactly 16,384
+//       output tokens);
+//     * enforce a 1500 s (25 min) client wall-clock timeout across headers and
+//       body. Note: Moonshot's non-streaming server timeout is 900 s; this
+//       client cap cannot extend it.
 //   All other requests (GitHub API, etc.) pass through to globalThis.fetch.
 //
 // Note: rebuilding action/dist/index.js with ncc after bumping
@@ -31,7 +36,50 @@ import https from 'node:https';
 import { URL } from 'node:url';
 
 const TIMEOUT_MS = 1_500_000;
+const ALLOWED_EFFORTS = new Set(['low', 'high', 'max']);
+const DEFAULT_EFFORT = 'high';
+const DEFAULT_MAX_COMPLETION_TOKENS = 131072;
+const MIN_MAX_COMPLETION_TOKENS = 65536;
+const MAX_MAX_COMPLETION_TOKENS = 1048576;
 const originalFetch = globalThis.fetch;
+
+function warn(message) {
+  // GitHub Actions parses ::warning:: workflow commands from stdout.
+  console.warn(`::warning title=Kimi reviewer configuration::${message}`);
+}
+
+function readEnv(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return '';
+}
+
+function resolveReasoningEffort() {
+  const raw = readEnv('INPUT_REASONING_EFFORT', 'KIMI_REASONING_EFFORT').toLowerCase();
+  if (!raw) return DEFAULT_EFFORT;
+  if (ALLOWED_EFFORTS.has(raw)) return raw;
+  warn(`Invalid reasoning_effort "${raw}"; expected low, high, or max. Falling back to ${DEFAULT_EFFORT}.`);
+  return DEFAULT_EFFORT;
+}
+
+function resolveMaxCompletionTokens() {
+  const raw = readEnv('INPUT_MAX_COMPLETION_TOKENS', 'KIMI_MAX_COMPLETION_TOKENS');
+  if (!raw) return DEFAULT_MAX_COMPLETION_TOKENS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < MIN_MAX_COMPLETION_TOKENS || value > MAX_MAX_COMPLETION_TOKENS) {
+    warn(
+      `Invalid max_completion_tokens "${raw}"; expected an integer in ` +
+      `${MIN_MAX_COMPLETION_TOKENS}..${MAX_MAX_COMPLETION_TOKENS}. Falling back to ${DEFAULT_MAX_COMPLETION_TOKENS}.`
+    );
+    return DEFAULT_MAX_COMPLETION_TOKENS;
+  }
+  return value;
+}
+
+const REASONING_EFFORT = resolveReasoningEffort();
+const MAX_COMPLETION_TOKENS = resolveMaxCompletionTokens();
 
 function patchChatRequest(init = {}) {
   if (typeof init.body !== 'string') return init;
@@ -43,8 +91,8 @@ function patchChatRequest(init = {}) {
   }
   if (!payload || typeof payload !== 'object') return init;
   delete payload.max_tokens;
-  payload.max_completion_tokens = 65536;
-  payload.reasoning_effort = 'low';
+  payload.max_completion_tokens = MAX_COMPLETION_TOKENS;
+  payload.reasoning_effort = REASONING_EFFORT;
   return { ...init, body: JSON.stringify(payload) };
 }
 

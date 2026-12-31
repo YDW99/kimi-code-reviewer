@@ -30,6 +30,14 @@ inputs:
     description: 'Fail the check on: critical, warning, never'
     required: false
     default: 'critical'
+  reasoning_effort:
+    description: 'Kimi K3.1 Pro reasoning effort: low, high (default), or max'
+    required: false
+    default: 'high'
+  max_completion_tokens:
+    description: 'Maximum completion tokens including reasoning (K3.1 Pro default 131072, max 1048576)'
+    required: false
+    default: '131072'
   config_path:
     description: 'Path to config file (relative to repo root)'
     required: false
